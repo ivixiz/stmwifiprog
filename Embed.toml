@@ -1,0 +1,8 @@
+[default.general]
+chip = "STM32G474RETx"
+
+[default.reset]
+halt_afterwards = false
+
+[default.rtt]
+enabled = false

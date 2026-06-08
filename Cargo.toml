@@ -1,0 +1,13 @@
+[package]
+name = "stm32g4-blink"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+embedded-hal = "1"
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+panic-halt = "0.2"
+
+stm32g4xx-hal = { version = "0.1.0", features = ["stm32g474", "rt"] }
