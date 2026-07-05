@@ -1,48 +1,152 @@
-# ESP32-C6 + STM32G474 Wi-Fi Programmer
+# STM32G474 Wi-Fi Programmable Firmware
 
-This repository combines two projects:
+Firmware for a NUCLEO-G474RE / STM32G474RE board. It is designed to work with
+an ESP32-C6 Wi-Fi programmer.
 
-* esprust — firmware for the ESP32-C6 that acts as a Wi-Fi bridge, web interface, and intermediary between a phone/computer and the STM32.
-* stmencoled — firmware for the STM32G474 that receives commands over UART, controls the bootloader mode, and can program flash over UART through the bootloader.
+Companion ESP32 firmware:
+[ivixiz/espwifistmprogrammer](https://github.com/ivixiz/espwifistmprogrammer)
 
-Together, they allow programming the STM32 over Wi-Fi without manually connecting a USB-UART adapter and without direct wired access from the computer to the STM32.
+## What This Firmware Does
 
-## How It Works
+This is the STM32 application firmware. Besides the OLED and encoder demo UI,
+it contains a small bootloader handoff hook:
 
-1. The ESP32-C6 creates an access point or connects to an existing Wi-Fi network.
-2. Through the web interface on the ESP32, you can set the Wi-Fi SSID/password and upload binary firmware for the STM32.
-3. The ESP32 sends commands and data to the STM32 over UART.
-4. The STM32 enters the UART bootloader and writes the firmware to flash.
+* USART1 runs on `PA9` / `PA10` at `115200` baud with even parity.
+* The ESP32 sends the magic bytes `ESPBOOT!`.
+* The STM32 replies with `0xA5`.
+* The STM32 stores a boot request in a backup register and performs a system
+  reset.
+* Very early after reset, the app sees that request and jumps to the STM32
+  system ROM bootloader at `0x1FFF0000`.
+* The ESP32 then programs flash through the official STM32 UART bootloader
+  protocol.
 
-## Connection Between the Boards
+The STM32 application itself does not write flash during Wi-Fi programming.
+It only provides the controlled jump into the built-in ROM bootloader.
 
-Minimal wiring diagram:
+## Current Hardware Wiring
 
-* ESP32-C6 3V3 -> STM32 3V3
-* ESP32-C6 GND -> STM32 GND
-* ESP32-C6 GPIO16 (TX) -> STM32 PA10 (USART1 RX)
-* ESP32-C6 GPIO17 (RX) -> STM32 PA9 (USART1 TX)
+This is the wiring used during development with the Seeed Studio ESP32-C6 board
+and NUCLEO-G474RE.
 
-Additionally, if you are programming the STM32 through ST-Link for the first time, you can use SWD for the initial firmware upload. For later updates over Wi-Fi, the UART connection between the ESP32-C6 and the STM32 is enough.
+| ESP32-C6 board pin | ESP32 signal | NUCLEO-G474RE pin | STM32 signal | Purpose |
+| --- | --- | --- | --- | --- |
+| D6 / TX | GPIO16 / UART1 TX | D2 / PA10 | USART1_RX | ESP -> STM bootloader UART |
+| D7 / RX | GPIO17 / UART1 RX | D6 / PA9 | USART1_TX | STM -> ESP bootloader UART |
+| D1 | GPIO1 | NRST / RESET | NRST | Reset STM32 after flashing |
+| D2 | GPIO2 | PB8 / BOOT0 | BOOT0 | Force user-flash boot after programming |
+| GND | GND | GND | GND | Common ground |
 
-## Pins and the Role of Each Project
+Power note: when both boards are powered from USB, common GND is required, but
+bridging `3V3` to `3V3` is usually not needed. Only connect the 3.3 V rails if
+you intentionally power one board from the other and understand the power path
+on both boards.
 
-### esprust
+BOOT0 is on `PB8` in this setup. Keep `PB8` free for BOOT0; do not share it
+with OLED I2C.
 
-* Runs on the ESP32-C6.
-* Provides a web page for configuring Wi-Fi and uploading `.bin` firmware.
-* Exchanges data with the STM32 over UART.
+## Application Pins
 
-### stmencoled
+| Function | STM32 pin |
+| --- | --- |
+| ESP UART RX into STM32 | PA10 / USART1_RX |
+| ESP UART TX from STM32 | PA9 / USART1_TX |
+| ESP BOOT0 control | PB8 / BOOT0 |
+| OLED I2C3 SCL | PA8 |
+| OLED I2C3 SDA | PB5 |
+| Encoder A | PC7 |
+| Encoder B | PB3 |
+| Encoder button | PB10 |
+| User LED | PA5 |
 
-* Runs on the STM32G474.
-* Listens to UART commands from the ESP32.
-* Supports UART bootloader mode and firmware writing to flash.
+The OLED uses I2C3 (`PA8` + `PB5`) so `PB8` can stay dedicated to BOOT0. The
+encoder A channel uses `PC7`; this avoids the earlier PB4 routing issue and
+lets both encoder directions work.
 
-## Quick Start
+## Build
 
-1. Build the firmware for the ESP32-C6 from the esprust directory.
-2. Build the firmware for the STM32G474 from the stmencoled directory.
-3. Connect the ESP32-C6 to the STM32 over UART according to the wiring diagram above.
-4. Upload the firmware to the ESP32-C6 and open the web interface.
-5. Configure Wi-Fi and upload the firmware for the STM32 through the upload page.
+Regular release build:
+
+```sh
+cd /home/dima/Documents/VSCode/Rust/stmencoled
+cargo build --release
+```
+
+To also regenerate the raw binary used by the ESP32 web uploader:
+
+```sh
+cd /home/dima/Documents/VSCode/Rust/stmencoled
+cargo build-bin
+```
+
+`cargo build-bin` runs `cargo build --release` and then `arm-none-eabi-objcopy`
+to update:
+
+```text
+target/thumbv7em-none-eabihf/release/stm32g474.bin
+```
+
+Use this `.bin` file on the ESP32 upload page.
+
+## First Flash Through ST-Link
+
+Wi-Fi programming needs this firmware to already be present on STM32, because
+the ESP32 asks the running app to jump to the ROM bootloader. For the first
+install, flash through ST-Link:
+
+```sh
+cd /home/dima/Documents/VSCode/Rust/stmencoled
+cargo run --release
+```
+
+The runner in `.cargo/config.toml` uses `probe-rs` with chip
+`STM32G474RETx`.
+
+Alternatively, build the `.bin` and flash it with STM32CubeProgrammer:
+
+```sh
+cd /home/dima/Documents/VSCode/Rust/stmencoled
+cargo build-bin
+/home/dima/st/stm32cubeclt_1.19.0/STM32CubeProgrammer/bin/STM32_Programmer_CLI \
+  -c port=SWD \
+  -w target/thumbv7em-none-eabihf/release/stm32g474.bin 0x08000000 \
+  -v \
+  -rst
+```
+
+## Flash Updates Through ESP32-C6
+
+1. Build the `.bin`:
+
+   ```sh
+   cd /home/dima/Documents/VSCode/Rust/stmencoled
+   cargo build-bin
+   ```
+
+2. Make sure the ESP32-C6 firmware from
+   [ivixiz/espwifistmprogrammer](https://github.com/ivixiz/espwifistmprogrammer)
+   is running and connected to the same Wi-Fi router.
+3. Open the ESP32 page from a phone or computer, for example:
+
+   ```text
+   http://192.168.0.68/
+   ```
+
+4. Upload:
+
+   ```text
+   target/thumbv7em-none-eabihf/release/stm32g474.bin
+   ```
+
+5. The ESP32 writes the binary to `0x08000000`, verifies it, pulls BOOT0 low,
+   resets STM32 through NRST, and the new application starts.
+
+## Notes
+
+* Upload raw `.bin` files to the ESP32 page, not `.elf` and not `.hex`.
+* If `cargo build --release` was run manually, the `.bin` may still be old.
+  Use `cargo build-bin` before uploading through the browser.
+* Future firmware versions should keep the `ESPBOOT!` USART1 hook if you want
+  Wi-Fi programming to keep working.
+* `PB8` must remain usable as BOOT0. If it is held high, STM32 will stay in the
+  ROM bootloader instead of running the application.
