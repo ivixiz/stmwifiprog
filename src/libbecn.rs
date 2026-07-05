@@ -57,6 +57,8 @@ const POW10_3: [f32; 9] = [1e-12, 1e-9, 1e-6, 1e-3, 1.0, 1e3, 1e6, 1e9, 1e12];
 const ENG_CARRY_TOP: i32 = 100_000;
 const ENG_KBASE: i32 = 100;
 const ENG_CARRY_DOWN: i32 = ENG_CARRY_TOP / ENG_KBASE;
+const TURN_QUEUE_LEN: usize = 16;
+const TURN_QUEUE_MASK: usize = TURN_QUEUE_LEN - 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
@@ -135,6 +137,7 @@ pub struct VirtButton {
     pub clicks: u8,
     flags: u16,
     timer: u32,
+    timeout_timer: u32,
     press_timer: Option<u32>,
     config: ButtonConfig,
     callback: Option<fn()>,
@@ -155,6 +158,7 @@ impl VirtButton {
                 ButtonLevel::ActiveHigh => 0,
             },
             timer: 0,
+            timeout_timer: 0,
             press_timer: None,
             config: ButtonConfig {
                 debounce_ms: 50,
@@ -175,6 +179,7 @@ impl VirtButton {
                 ButtonLevel::ActiveHigh => 0,
             },
             timer: 0,
+            timeout_timer: 0,
             press_timer: None,
             config,
             callback: None,
@@ -397,7 +402,7 @@ impl VirtButton {
     }
 
     pub fn timeout_state(&self, now_ms: u32) -> bool {
-        self.flag(TOUT) && elapsed(now_ms, self.timer) >= self.config.timeout_ms
+        self.flag(TOUT) && elapsed(now_ms, self.timeout_timer) >= self.config.timeout_ms
     }
 
     pub fn press_for(&self, now_ms: u32) -> Option<u32> {
@@ -531,6 +536,7 @@ impl VirtButton {
                 self.flags |= TOUT;
                 self.press_timer = None;
                 self.timer = now_ms;
+                self.timeout_timer = now_ms;
             }
             self.flags &= !DEB;
         }
@@ -538,14 +544,17 @@ impl VirtButton {
         self.flags & BUTTON_EVENT_FLAGS != 0
     }
 
+    #[inline]
     fn flag(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
 
+    #[inline]
     fn mask_eq(&self, mask: u16, value: u16) -> bool {
         self.flags & mask == value
     }
 
+    #[inline]
     fn write_flag(&mut self, flag: u16, value: bool) {
         if value {
             self.flags |= flag;
@@ -555,22 +564,17 @@ impl VirtButton {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct TurnSample {
-    direction: i8,
-    fast: bool,
-}
-
 pub struct VirtEncoder {
     previous_a: bool,
     previous_b: bool,
     position: i8,
     direction: i8,
     turn_event: bool,
-    isr_event: Option<i8>,
+    isr_event: i8,
     use_isr: bool,
     fast: bool,
     fast_step: u8,
+    last_turn_ms: u32,
     config: EncoderConfig,
     pub counter: i32,
 }
@@ -589,10 +593,11 @@ impl VirtEncoder {
             position: 0,
             direction: -1,
             turn_event: false,
-            isr_event: None,
+            isr_event: 0,
             use_isr: false,
             fast: false,
             fast_step: 0,
+            last_turn_ms: 0,
             config: EncoderConfig {
                 encoder_type: EncoderType::Step4Low,
                 reverse: false,
@@ -610,10 +615,11 @@ impl VirtEncoder {
             position: 0,
             direction: -1,
             turn_event: false,
-            isr_event: None,
+            isr_event: 0,
             use_isr: false,
             fast: false,
             fast_step: 0,
+            last_turn_ms: 0,
             config,
             counter: 0,
         }
@@ -669,16 +675,14 @@ impl VirtEncoder {
         if trigger == 0 || self.fast_step <= trigger {
             return self.fstep();
         }
-        let shift = usize::from(trigger)
-            .saturating_add(FAST_STEPS.len() - 1)
-            .saturating_sub(usize::from(self.fast_step));
-        value.checked_shr(shift.min(31) as u32).unwrap_or(0)
+        let shift = u32::from(trigger) + (FAST_STEPS.len() as u32 - 1) - u32::from(self.fast_step);
+        value >> shift
     }
 
     pub fn tick_isr(&mut self, a: bool, b: bool) -> i8 {
         let direction = self.poll_enc(a, b);
         if direction != 0 {
-            self.isr_event = Some(direction);
+            self.isr_event = direction;
             self.direction = direction;
         }
         direction
@@ -715,15 +719,17 @@ impl VirtEncoder {
     }
 
     pub fn tick_raw_from_isr(&mut self) -> i8 {
-        if let Some(direction) = self.isr_event.take() {
-            self.direction = direction;
-            self.turn_event = true;
-            direction
-        } else {
-            0
+        let direction = self.isr_event;
+        if direction == 0 {
+            return 0;
         }
+        self.isr_event = 0;
+        self.direction = direction;
+        self.turn_event = true;
+        direction
     }
 
+    #[inline]
     pub fn poll_enc(&mut self, a: bool, b: bool) -> i8 {
         let index = ((self.previous_a as u32) << 3)
             | ((self.previous_b as u32) << 2)
@@ -763,9 +769,9 @@ impl VirtEncoder {
 pub struct VirtEncButton {
     button: VirtButton,
     encoder: VirtEncoder,
-    queue: [TurnSample; 5],
+    queue: [i8; TURN_QUEUE_LEN],
     queue_head: usize,
-    queue_len: usize,
+    queue_tail: usize,
 }
 
 impl Default for VirtEncButton {
@@ -779,12 +785,9 @@ impl VirtEncButton {
         Self {
             button: VirtButton::new(level),
             encoder: VirtEncoder::new(),
-            queue: [TurnSample {
-                direction: 0,
-                fast: false,
-            }; 5],
+            queue: [0; TURN_QUEUE_LEN],
             queue_head: 0,
-            queue_len: 0,
+            queue_tail: 0,
         }
     }
 
@@ -829,7 +832,7 @@ impl VirtEncButton {
     }
 
     pub fn timeout_enc(&self, now_ms: u32) -> bool {
-        elapsed(now_ms, self.button.timer) >= self.encoder.config.fast_step_ms
+        elapsed(now_ms, self.encoder.last_turn_ms) >= self.encoder.config.fast_step_ms
     }
 
     pub fn clear(&mut self, reset_timeout: bool, now_ms: u32) {
@@ -910,11 +913,13 @@ impl VirtEncButton {
 
     pub fn tick_isr(&mut self, a: bool, b: bool, now_ms: u32) -> i8 {
         let direction = self.encoder.poll_enc(a, b);
-        if direction != 0 && self.queue_len < self.queue.len() {
-            let tail = (self.queue_head + self.queue_len) % self.queue.len();
+        if direction != 0 {
             let fast = self.check_fast(now_ms);
-            self.queue[tail] = TurnSample { direction, fast };
-            self.queue_len += 1;
+            let next = (self.queue_tail + 1) & TURN_QUEUE_MASK;
+            if next != self.queue_head {
+                self.queue[self.queue_tail] = encode_turn(direction, fast);
+                self.queue_tail = next;
+            }
         }
         direction
     }
@@ -957,9 +962,9 @@ impl VirtEncButton {
 
     fn tick_raw_inner(&mut self, button: bool, direction: i8, now_ms: u32) -> bool {
         let mut encoder_event = false;
-        if let Some(sample) = self.pop_turn() {
-            self.encoder.direction = sample.direction;
-            self.encoder.fast = sample.fast;
+        if let Some((sample_direction, sample_fast)) = self.pop_turn() {
+            self.encoder.direction = sample_direction;
+            self.encoder.fast = sample_fast;
             encoder_event = true;
         } else if direction != 0 {
             self.encoder.direction = direction;
@@ -974,36 +979,33 @@ impl VirtEncButton {
                 self.button.clicks = 0;
             }
             self.button.flags |= TOUT;
+            self.button.timeout_timer = now_ms;
             self.encoder.turn_event = true;
         }
 
         self.button.tick_raw(button, now_ms) | encoder_event
     }
 
+    #[inline]
     fn check_fast(&mut self, now_ms: u32) -> bool {
-        let delta = elapsed(now_ms, self.button.timer);
-        let threshold = self
-            .encoder
-            .config
-            .fast_ms
-            .checked_shr(u32::from(self.encoder.fast_step))
-            .unwrap_or(0);
+        let delta = elapsed(now_ms, self.encoder.last_turn_ms);
+        let threshold = self.encoder.config.fast_ms >> u32::from(self.encoder.fast_step);
         let fast = delta < threshold;
-        if fast {
-            self.encoder.fast_step = self.encoder.fast_step.saturating_add(1);
+        if fast && usize::from(self.encoder.fast_step) + 1 < FAST_STEPS.len() {
+            self.encoder.fast_step += 1;
         }
-        self.button.timer = now_ms;
+        self.encoder.last_turn_ms = now_ms;
         fast
     }
 
-    fn pop_turn(&mut self) -> Option<TurnSample> {
-        if self.queue_len == 0 {
+    #[inline]
+    fn pop_turn(&mut self) -> Option<(i8, bool)> {
+        if self.queue_head == self.queue_tail {
             return None;
         }
         let sample = self.queue[self.queue_head];
-        self.queue_head = (self.queue_head + 1) % self.queue.len();
-        self.queue_len -= 1;
-        Some(sample)
+        self.queue_head = (self.queue_head + 1) & TURN_QUEUE_MASK;
+        Some(decode_turn(sample))
     }
 }
 
@@ -1114,6 +1116,14 @@ impl EngValue {
         }
     }
 
+    fn scaled_value(value: EngVal) -> f32 {
+        if value.sign == 0 {
+            return 0.0;
+        }
+        let index = ((value.exp3.clamp(-12, 12) + 12) / 3) as usize;
+        value.sign as f32 * value.mant as f32 * POW10_3[index]
+    }
+
     pub fn prefix(&self) -> char {
         let index = ((self.v.exp3.clamp(-12, 12) + 12) / 3) as usize;
         ENG_PREFIXES[index]
@@ -1167,7 +1177,8 @@ impl EngValue {
                 return;
             }
             if step >= value.mant as u32 {
-                *value = EngVal::ZERO;
+                value.mant = 0;
+                value.sign = 0;
             } else {
                 value.mant -= step as i32;
             }
@@ -1184,16 +1195,16 @@ impl EngValue {
         }
 
         if value.sign > 0 {
-            if value.exp3 >= self.maxv.exp3 && value.mant >= self.maxv.mant {
+            if Self::scaled_value(*value) >= Self::scaled_value(self.maxv) {
                 *value = self.maxv;
                 return;
             }
-        } else if value.exp3 <= self.minv.exp3 && value.mant >= self.minv.mant {
+        } else if Self::scaled_value(*value) <= Self::scaled_value(self.minv) {
             *value = self.minv;
             return;
         }
 
-        value.mant = value.mant.saturating_add(step.min(i32::MAX as u32) as i32);
+        value.mant += step as i32;
     }
 }
 
@@ -1487,6 +1498,18 @@ impl DerefMut for MultiButton {
     }
 }
 
+#[inline]
+fn encode_turn(direction: i8, fast: bool) -> i8 {
+    direction * if fast { 2 } else { 1 }
+}
+
+#[inline]
+fn decode_turn(sample: i8) -> (i8, bool) {
+    let direction = if sample < 0 { -1 } else { 1 };
+    (direction, sample.unsigned_abs() > 1)
+}
+
+#[inline]
 fn elapsed(now_ms: u32, started_ms: u32) -> u32 {
     now_ms.wrapping_sub(started_ms)
 }
@@ -1548,6 +1571,54 @@ mod tests {
     }
 
     #[test]
+    fn engineering_value_negative_milli_does_not_jump_to_minimum() {
+        let mut number = EngValue::default();
+        number.constrain(500.0, -500.0, -3);
+        number.v = EngVal {
+            mant: 99_900,
+            exp3: -3,
+            sign: -1,
+        };
+
+        number.step(-1);
+
+        assert_eq!(
+            number.v,
+            EngVal {
+                mant: 99_901,
+                exp3: -3,
+                sign: -1,
+            }
+        );
+        assert!(number.as_f32() > -2.0);
+
+        number.v = EngVal {
+            mant: 99_999,
+            exp3: -3,
+            sign: -1,
+        };
+        number.step(-1);
+        assert_eq!(
+            number.v,
+            EngVal {
+                mant: 100,
+                exp3: 0,
+                sign: -1,
+            }
+        );
+        number.step(-1);
+        assert_eq!(
+            number.v,
+            EngVal {
+                mant: 101,
+                exp3: 0,
+                sign: -1,
+            }
+        );
+        assert!(number.as_f32() > -2.0);
+    }
+
+    #[test]
     fn button_reports_hold_and_repeating_steps() {
         let mut button = VirtButton::new(ButtonLevel::ActiveHigh);
         button.set_debounce_timeout(0);
@@ -1586,6 +1657,44 @@ mod tests {
         assert!(encoder.tick_button(false, 212));
         assert_eq!(encoder.dir(), first_direction);
         assert!(encoder.fast());
+    }
+
+    #[test]
+    fn encoder_queue_keeps_a_fast_burst() {
+        let mut encoder = VirtEncButton::new(ButtonLevel::ActiveHigh);
+        encoder.init_enc(false, false);
+        encoder.set_enc_isr(true);
+
+        let mut now = 200;
+        for _ in 0..10 {
+            for (a, b) in [(false, true), (true, true), (true, false), (false, false)] {
+                encoder.tick_isr(a, b, now);
+                now += 1;
+            }
+        }
+
+        let mut turns = 0;
+        while encoder.tick_button(false, now) {
+            if encoder.turn() {
+                turns += 1;
+            }
+            now += 1;
+        }
+        assert_eq!(turns, 10);
+    }
+
+    #[test]
+    fn encoder_timing_does_not_change_button_hold_timing() {
+        let mut encoder = VirtEncButton::new(ButtonLevel::ActiveHigh);
+        encoder.button_mut().set_debounce_timeout(0);
+        encoder.button_mut().set_hold_timeout(100);
+        encoder.init_enc(false, false);
+
+        assert!(encoder.tick(false, false, true, 0));
+        assert!(encoder.check_fast(20));
+        assert!(encoder.check_fast(30));
+        assert!(encoder.tick(false, false, true, 100));
+        assert!(encoder.hold());
     }
 
     #[test]
