@@ -12,16 +12,17 @@ use cortex_m::{
     peripheral::{syst::SystClkSource, NVIC, SCB, SYST},
 };
 use cortex_m_rt::entry;
+use embedded_hal_bus::spi::ExclusiveDevice;
 use panic_halt as _;
 use stm32g474::libbecn::{Action, ButtonLevel, EncButton, EncoderType, EngValue};
-use stm32g474::ssd1306::{DisplayType, Fill, I2cInterface, OledInterface, SsdOled, WriteMode};
+use stm32g474::gc9d01::{DisplayType, Fill, Gc9d01, Rgb, SpiInterface, TftInterface, WriteMode};
 use stm32g4xx_hal::{
     gpio::{self, ExtiPin, Input, PinState, SignalEdge},
-    i2c::I2cExt,
     prelude::*,
     pwr::{PwrExt, VoltageScale},
     rcc::{Config, PllConfig, PllMDiv, PllNMul, PllPDiv, PllQDiv, PllRDiv, PllSrc},
     serial::FullConfig,
+    spi::{NoMiso, SpiExt, MODE_0},
     stm32::{self, interrupt, Interrupt},
     time::RateExtU32,
 };
@@ -29,11 +30,72 @@ use stm32g4xx_hal::{
 #[allow(dead_code)]
 mod ssd1306;
 
+// A 160x40 RGB565 framebuffer is 12.8 KiB and avoids single-pixel artifacts.
+type Tft<IF> = Gc9d01<IF, { 160 * 40 }>;
+
+struct DisplayDelay;
+
+impl embedded_hal::delay::DelayNs for DisplayDelay {
+    fn delay_ns(&mut self, ns: u32) {
+        asm::delay((ns / 6).max(1));
+    }
+}
+
+struct Display<IF: TftInterface> {
+    tft: Tft<IF>,
+    text_color: Rgb,
+}
+
+impl<IF: TftInterface> Display<IF> {
+    fn new(interface: IF) -> Self {
+        Self {
+            tft: Gc9d01::new(interface, DisplayType::GC9D01_160x40),
+            text_color: Rgb::WHITE,
+        }
+    }
+
+    fn set_text_color(&mut self, color: Rgb) {
+        self.text_color = color;
+    }
+    fn clear(&mut self) -> Result<(), IF::Error> { self.tft.clear(Rgb::BLACK) }
+    fn home(&mut self) -> Result<(), IF::Error> { self.tft.home() }
+    fn set_cursor(&mut self, x: i16, y: i16) -> Result<(), IF::Error> { self.tft.set_cursor(x, y) }
+    fn set_scale(&mut self, scale: u8) -> Result<(), IF::Error> { self.tft.set_scale(scale) }
+    fn invert_text(&mut self, on: bool) { self.tft.invert_text(on); }
+    fn auto_println(&mut self, on: bool) { self.tft.auto_println(on); }
+    fn set_text_mode(&mut self, mode: WriteMode) { self.tft.set_text_mode(mode); }
+    fn print_char(&mut self, byte: u8) -> Result<(), IF::Error> { self.tft.print_char(byte, Rgb::WHITE) }
+    fn print_str(&mut self, text: &str) -> Result<(), IF::Error> { self.tft.print_str(text, Rgb::WHITE) }
+    fn update(&mut self) -> Result<(), IF::Error> { self.tft.update() }
+    fn update_region(&mut self, x0: u8, y0: u8, x1: u8, y1: u8) -> Result<(), IF::Error> { self.tft.update_region(x0, y0, x1, y1) }
+    fn set_contrast(&mut self, _contrast: u8) -> Result<(), IF::Error> { Ok(()) }
+    fn invert_display(&mut self, on: bool) -> Result<(), IF::Error> { self.tft.invert_display(on) }
+    fn flip_h(&mut self, on: bool) -> Result<(), IF::Error> { self.tft.flip_h(on) }
+    fn flip_v(&mut self, on: bool) -> Result<(), IF::Error> { self.tft.flip_v(on) }
+    fn set_power(&mut self, on: bool) -> Result<(), IF::Error> { self.tft.set_power(on) }
+    fn dot(&mut self, x: i16, y: i16, fill: bool) -> Result<(), IF::Error> { self.tft.dot(x, y, fill, Rgb::WHITE) }
+    fn line_h(&mut self, y: i16, x0: i16, x1: i16, fill: bool) -> Result<(), IF::Error> { self.tft.line_h(y, x0, x1, fill, Rgb::WHITE) }
+    fn line_v(&mut self, x: i16, y0: i16, y1: i16, fill: bool) -> Result<(), IF::Error> { self.tft.line_v(x, y0, y1, fill, Rgb::WHITE) }
+    fn line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16, fill: bool) -> Result<(), IF::Error> { self.tft.line(x0, y0, x1, y1, fill, Rgb::WHITE) }
+    fn rect(&mut self, x0: i16, y0: i16, x1: i16, y1: i16, fill: Fill) -> Result<(), IF::Error> { self.tft.rect(x0, y0, x1, y1, fill, Rgb::WHITE) }
+    fn circle(&mut self, x: i16, y: i16, radius: i16, fill: Fill) -> Result<(), IF::Error> { self.tft.circle(x, y, radius, fill, Rgb::WHITE) }
+    fn round_rect(&mut self, x0: i16, y0: i16, x1: i16, y1: i16, fill: Fill) -> Result<(), IF::Error> { self.tft.round_rect(x0, y0, x1, y1, fill, Rgb::WHITE) }
+    fn draw_bitmap(&mut self, x: i16, y: i16, frame: &[u8], width: i16, height: i16, invert: bool) -> Result<(), IF::Error> { self.tft.draw_bitmap(x, y, frame, width, height, invert, Rgb::WHITE) }
+    fn draw_bitmap_mode(&mut self, x: i16, y: i16, frame: &[u8], width: i16, height: i16, invert: bool, mode: WriteMode) -> Result<(), IF::Error> { self.tft.draw_bitmap_mode(x, y, frame, width, height, invert, mode, Rgb::WHITE) }
+}
+
+impl<IF: TftInterface> Write for Display<IF> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.tft
+            .print_str(text, self.text_color)
+            .map_err(|_| core::fmt::Error)
+    }
+}
 static MILLIS: AtomicU32 = AtomicU32::new(0);
 static CALLBACKS: AtomicU32 = AtomicU32::new(0);
 static BOOTLOADER_MAGIC_MATCHED: AtomicU32 = AtomicU32::new(0);
 
-type EncoderDevice = EncButton<gpio::PC7<Input>, gpio::PB3<Input>, gpio::PB10<Input>>;
+type EncoderDevice = EncButton<gpio::PB12<Input>, gpio::PB10<Input>, gpio::PB11<Input>>;
 
 static ENCODER: Mutex<RefCell<Option<EncoderDevice>>> = Mutex::new(RefCell::new(None));
 static WIFI_LINK: Mutex<RefCell<WifiLinkState>> = Mutex::new(RefCell::new(WifiLinkState::new()));
@@ -541,16 +603,27 @@ fn USART1() {
     BOOTLOADER_MAGIC_MATCHED.store(matched as u32, Ordering::Relaxed);
 }
 
-#[interrupt]
-fn EXTI3() {
-    encoder_exti(1 << 3); // PB3
-}
+// #[interrupt]
+// fn EXTI3() {
+//     encoder_exti(1 << 3); // PB3
+// }
+
+// #[interrupt]
+// fn EXTI9_5() {
+//     encoder_exti(1 << 7); // PC7
+// }
 
 #[interrupt]
-fn EXTI9_5() {
-    encoder_exti(1 << 7); // PC7
-}
+fn EXTI15_10() {
+    let exti = unsafe { &*stm32::EXTI::ptr() };
+    let pending = exti.pr1().read().bits();
 
+    let mask = pending & ((1 << 10) | (1 << 12));
+
+    if mask != 0 {
+        encoder_exti(mask);
+    }
+}
 //BOOTLOADER #########################################
 fn boot_request(value: Option<u32>) -> u32 {
     unsafe {
@@ -734,8 +807,8 @@ fn next_mode(mode: WriteMode, direction: i8) -> WriteMode {
 fn change_page(page: u8, direction: i8) -> u8 {
     (i16::from(page) + i16::from(direction)).rem_euclid(i16::from(PAGE_COUNT)) as u8
 }
-fn print_text_field<IF: OledInterface, const N: usize>(
-    oled: &mut SsdOled<IF, 512>,
+fn print_text_field<IF: TftInterface, const N: usize>(
+    oled: &mut Display<IF>,
     field: &TextField<N>,
     origin_x: i16,
     origin_y: i16,
@@ -789,8 +862,8 @@ fn print_text_field<IF: OledInterface, const N: usize>(
 
     Ok(())
 }
-fn print_window<IF: OledInterface>(
-    oled: &mut SsdOled<IF, 512>,
+fn print_window<IF: TftInterface>(
+    oled: &mut Display<IF>,
     bytes: &[u8],
     width: usize,
     offset: usize,
@@ -855,8 +928,8 @@ fn wifi_status_text(app: &AppState) -> &'static str {
         "Connect to:"
     }
 }
-fn render_wifi_menu<IF: OledInterface>(
-    oled: &mut SsdOled<IF, 512>,
+fn render_wifi_menu<IF: TftInterface>(
+    oled: &mut Display<IF>,
     app: &AppState,
 ) -> Result<(), IF::Error> {
     let cursor_index = wifi_row_index(app.wifi_setup_cursor);
@@ -963,9 +1036,26 @@ fn esp_uart_write_bytes(bytes: &[u8]) {
     }
     while usart.isr().read().tc().bit_is_clear() {}
 }
+fn rainbow_color(now_ms: u32) -> Rgb {
+    // Полный проход по радуге за 6 секунд
+    const PERIOD_MS: u32 = 2_000;
 
-fn render<IF: OledInterface>(
-    oled: &mut SsdOled<IF, 512>,
+    // 6 цветовых участков по 256 уровней
+    let phase = (now_ms % PERIOD_MS) * 1536 / PERIOD_MS;
+    let sector = phase / 256;
+    let x = (phase % 256) as u8;
+
+    match sector {
+        0 => Rgb::new(255, x, 0),         // red -> yellow
+        1 => Rgb::new(255 - x, 255, 0),   // yellow -> green
+        2 => Rgb::new(0, 255, x),         // green -> cyan
+        3 => Rgb::new(0, 255 - x, 255),   // cyan -> blue
+        4 => Rgb::new(x, 0, 255),         // blue -> magenta
+        _ => Rgb::new(255, 0, 255 - x),   // magenta -> red
+    }
+}
+fn render<IF: TftInterface>(
+    oled: &mut Display<IF>,
     app: &AppState,
     input: InputSnapshot,
     now: u32,
@@ -1036,15 +1126,32 @@ fn render<IF: OledInterface>(
         }
         2 => {
             let _ = write!(oled, "3/8 ENG VALUE");
+
             oled.set_cursor(0, 8)?;
             oled.set_scale(2)?;
-            let _ = write!(oled, "{:.2}{}", app.number.mant(), app.number.prefix());
+
+            // Плавно меняющийся радужный цвет
+            oled.set_text_color(rainbow_color(now));
+
+            let _ = write!(
+                oled,
+                "{:.2}{}",
+                app.number.mant(),
+                app.number.prefix()
+            );
+
+            // Остальной интерфейс снова белый
+            oled.set_text_color(Rgb::WHITE);
+
             oled.set_scale(1)?;
             oled.set_cursor(0, 24)?;
+
             let _ = write!(
                 oled,
                 "step={} e{} s{}",
-                input.adaptive_step, app.number.v.exp3, app.number.v.sign
+                input.adaptive_step,
+                app.number.v.exp3,
+                app.number.v.sign
             );
         }
         3 => {
@@ -1099,13 +1206,12 @@ fn render<IF: OledInterface>(
             oled.set_cursor(70, 20)?;
             oled.print_str("REPL")?;
 
-            let buffer = oled.buffer_mut();
             for x in 123..128 {
-                for page in 0..4 {
-                    buffer[x * 4 + page] = if (x + page) & 1 == 0 { 0xAA } else { 0x55 };
+                for y in 0..32 {
+                    oled.dot(x, y, (x + y) & 1 == 0)?;
                 }
             }
-            let nonzero = oled.buffer().iter().filter(|&&byte| byte != 0).count();
+            let nonzero = 80;
             oled.set_cursor(96, 0)?;
             let _ = write!(oled, "N{}", nonzero);
         }
@@ -1145,14 +1251,22 @@ fn main() -> ! {
         .constrain()
         .vos(VoltageScale::Range1 { enable_boost: true })
         .freeze();
+    // let pll_cfg = PllConfig {
+    //     mux: PllSrc::HSI,
+    //     m: PllMDiv::DIV_4,
+    //     n: PllNMul::MUL_85,
+    //     p: Some(PllPDiv::DIV_2),
+    //     q: Some(PllQDiv::DIV_2),
+    //     r: Some(PllRDiv::DIV_2),
+    // };//170MHz
     let pll_cfg = PllConfig {
-        mux: PllSrc::HSI,
+        mux: PllSrc::HSE(20.MHz()),
         m: PllMDiv::DIV_4,
-        n: PllNMul::MUL_85,
+        n: PllNMul::MUL_64,
         p: Some(PllPDiv::DIV_2),
         q: Some(PllQDiv::DIV_2),
         r: Some(PllRDiv::DIV_2),
-    };
+    };//160MHz
     let mut rcc = rcc.freeze(Config::pll().pll_cfg(pll_cfg).boost(true), pwr_cfg);
     let syscfg = dp.SYSCFG;
     let mut exti = dp.EXTI;
@@ -1166,7 +1280,6 @@ fn main() -> ! {
     let gpiob = dp.GPIOB.split(&mut rcc);
     let gpioc = dp.GPIOC.split(&mut rcc);
 
-    let mut led = gpioa.pa5.into_push_pull_output();
     let _esp_serial = dp
         .USART1
         .usart(
@@ -1182,10 +1295,12 @@ fn main() -> ! {
             .modify(|_, w| w.rxneie().set_bit());
     }
 
-    let mut enc_a = gpioc.pc7.into_pull_up_input();
-    let mut enc_b = gpiob.pb3.into_pull_up_input();
-    let enc_button = gpiob.pb10.into_pull_down_input();
-
+    let mut enc_a = gpiob.pb12.into_pull_up_input();
+    let mut enc_b = gpiob.pb10.into_pull_up_input();
+    let enc_button = gpiob.pb11.into_pull_up_input();
+    // let mut enc_a = gpiob.pb12.into_floating_input();
+    // let mut enc_b = gpiob.pb10.into_floating_input();
+    // let enc_button = gpiob.pb11.into_floating_input();
     // HAL 0.1.0 SysCfgExt::constrain() passes a stack address to its
     // bit-band helper, so enable SYSCFG and route PB3/PC7 through PAC.
     unsafe {
@@ -1194,9 +1309,9 @@ fn main() -> ! {
             .modify(|_, w| w.syscfgen().enabled());
     }
     cortex_m::asm::dsb();
-    syscfg.exticr1().modify(|_, w| unsafe { w.exti3().bits(1) });
+    syscfg.exticr3().modify(|_, w| unsafe { w.exti10().bits(1) });
 
-    syscfg.exticr2().modify(|_, w| unsafe { w.exti7().bits(2) });
+    syscfg.exticr4().modify(|_, w| unsafe { w.exti12().bits(1) });
 
     enc_a.trigger_on_edge(&mut exti, SignalEdge::RisingFalling);
     enc_b.trigger_on_edge(&mut exti, SignalEdge::RisingFalling);
@@ -1205,12 +1320,12 @@ fn main() -> ! {
     enc_a.clear_interrupt_pending_bit();
     enc_b.clear_interrupt_pending_bit();
 
-    let mut enc = EncButton::new(enc_a, enc_b, enc_button, ButtonLevel::ActiveHigh);
+    let mut enc = EncButton::new(enc_a, enc_b, enc_button, ButtonLevel::ActiveLow);
     enc.init().unwrap();
     enc.set_fast_timeout(120);
     enc.set_fast_step_timeout(40);
     enc.set_enc_isr(true);
-    enc.button_mut().set_button_level(ButtonLevel::ActiveHigh);
+    enc.button_mut().set_button_level(ButtonLevel::ActiveLow);
     enc.button_mut().set_debounce_timeout(50);
     enc.button_mut().set_click_timeout(300);
     enc.button_mut().set_hold_timeout(600);
@@ -1219,41 +1334,32 @@ fn main() -> ! {
     enc.button_mut().attach(button_callback);
     free(|cs| ENCODER.borrow(cs).replace(Some(enc)));
 
-    NVIC::unpend(Interrupt::EXTI9_5);
-    NVIC::unpend(Interrupt::EXTI3);
+    NVIC::unpend(Interrupt::EXTI15_10);
+    //NVIC::unpend(Interrupt::EXTI9_5);
+    //NVIC::unpend(Interrupt::EXTI3);
     NVIC::unpend(Interrupt::USART1);
     unsafe {
-        NVIC::unmask(Interrupt::EXTI9_5);
-        NVIC::unmask(Interrupt::EXTI3);
+        NVIC::unmask(Interrupt::EXTI15_10);
+        //NVIC::unmask(Interrupt::EXTI9_5);
+        //NVIC::unmask(Interrupt::EXTI3);
         NVIC::unmask(Interrupt::USART1);
     }
 
-    let mut scl = gpioa.pa8.into_open_drain_output_in_state(PinState::High);
-    let mut sda = gpiob.pb5.into_open_drain_output_in_state(PinState::High);
-    sda.set_high();
-    scl.set_high();
-    asm::delay(8_000);
-    for _ in 0..16 {
-        scl.set_low();
-        asm::delay(8_000);
-        scl.set_high();
-        asm::delay(8_000);
-    }
-    sda.set_low();
-    asm::delay(8_000);
-    scl.set_high();
-    asm::delay(8_000);
-    sda.set_high();
-    asm::delay(8_000);
+    let mut backlight = gpiob.pb6.into_push_pull_output();
+    backlight.set_high();
 
-    let scl = scl.into_alternate_open_drain::<2>().internal_pull_up(true);
-    let sda = sda.into_alternate_open_drain::<8>().internal_pull_up(true);
-    let i2c = dp.I2C3.i2c((sda, scl), 400_u32.kHz(), &mut rcc);
-    let mut oled =
-        SsdOled::<_, 512>::new(I2cInterface::new(i2c, 0x3C), DisplayType::SSD1306_128x32);
-
-    oled.init().unwrap();
-    oled.set_contrast(0x7F).unwrap();
+    let dc = gpiob.pb7.into_push_pull_output_in_state(PinState::Low);
+    let cs = gpioa.pa4.into_push_pull_output_in_state(PinState::High);
+    let sck = gpioa.pa5.into_alternate::<5>();
+    let mosi = gpioa.pa7.into_alternate::<5>();
+    let spi = dp
+        .SPI1
+        .spi((sck, NoMiso, mosi), MODE_0, 8.MHz(), &mut rcc);
+    let spi = ExclusiveDevice::new_no_delay(spi, cs).unwrap();
+    let interface = SpiInterface::new(spi, dc);
+    let mut oled = Display::new(interface);
+    let mut display_delay = DisplayDelay;
+    oled.tft.init(&mut display_delay).unwrap();
 
     let mut app = AppState::new();
     let mut last_draw = 0;
@@ -1561,12 +1667,6 @@ fn main() -> ! {
         if app.page == 7 && input.hold {
             app.wifi_show_password = !app.wifi_show_password;
             dirty = true;
-        }
-
-        if input.pressing || !app.power_on {
-            led.set_high();
-        } else {
-            led.set_low();
         }
 
         if !dirty && now.wrapping_sub(last_draw) < 40 {

@@ -42,8 +42,7 @@ bridging `3V3` to `3V3` is usually not needed. Only connect the 3.3 V rails if
 you intentionally power one board from the other and understand the power path
 on both boards.
 
-BOOT0 is on `PB8` in this setup. Keep `PB8` free for BOOT0; do not share it
-with OLED I2C.
+BOOT0 is on `PB8` in this setup. Keep `PB8` free for BOOT0.
 
 ## Application Pins
 
@@ -52,16 +51,19 @@ with OLED I2C.
 | ESP UART RX into STM32 | PA10 / USART1_RX |
 | ESP UART TX from STM32 | PA9 / USART1_TX |
 | ESP BOOT0 control | PB8 / BOOT0 |
-| OLED I2C3 SCL | PA8 |
-| OLED I2C3 SDA | PB5 |
+| GC9D01 SPI1 SCK | PA5 |
+| GC9D01 SPI1 MOSI | PA7 |
+| GC9D01 CS | PA4 |
+| GC9D01 DC | PB7 |
+| GC9D01 RESET | NRST |
+| GC9D01 backlight | PB6 (HIGH) |
 | Encoder A | PC7 |
 | Encoder B | PB3 |
 | Encoder button | PB10 |
-| User LED | PA5 |
 
-The OLED uses I2C3 (`PA8` + `PB5`) so `PB8` can stay dedicated to BOOT0. The
-encoder A channel uses `PC7`; this avoids the earlier PB4 routing issue and
-lets both encoder directions work.
+The GC9D01 module is the `160x40` variant and uses SPI1. The encoder A channel
+uses `PC7`; this avoids the earlier PB4 routing issue and lets both encoder
+directions work.
 
 ## Build
 

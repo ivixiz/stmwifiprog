@@ -1268,7 +1268,7 @@ mod tests {
 // ─── Таблица символов (ASCII 0x20..0x7E + кириллица Win1251 0xC0..0xFF) ──────
 
 #[rustfmt::skip]
-static CHAR_MAP: [[u8; 5]; 161] = [
+pub(crate) static CHAR_MAP: [[u8; 5]; 161] = [
     // ASCII 0x20–0x7E (95 символов)
     [0x00,0x00,0x00,0x00,0x00], //   32
     [0x00,0x00,0x6F,0x00,0x00], // ! 33
